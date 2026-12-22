@@ -18,6 +18,11 @@ function createAuthInstance() {
     };
   }
 
+  const isHttpsProduction =
+    env.NODE_ENV === "production" ||
+    env.BETTER_AUTH_URL.startsWith("https://") ||
+    Boolean(process.env.VERCEL);
+
   return betterAuth({
     secret: env.BETTER_AUTH_SECRET,
     baseURL: env.BETTER_AUTH_URL,
@@ -102,9 +107,12 @@ function createAuthInstance() {
       updateAge: 60 * 60 * 24
     },
     advanced: {
+      useSecureCookies: isHttpsProduction,
       defaultCookieAttributes: {
-        sameSite: env.NODE_ENV === "production" ? "none" : "lax",
-        secure: env.NODE_ENV === "production"
+        sameSite: isHttpsProduction ? "none" : "lax",
+        secure: isHttpsProduction,
+        httpOnly: true,
+        path: "/"
       }
     },
     plugins: [
