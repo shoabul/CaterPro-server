@@ -1,6 +1,6 @@
-import express from "express";
+import express, { type RequestHandler } from "express";
 import cors from "cors";
-import helmet from "helmet";
+import helmet, { type HelmetOptions } from "helmet";
 import { toNodeHandler } from "better-auth/node";
 import { connectDB, closeDB } from "./config/db.js";
 import { allowedOrigins, env } from "./config/env.js";
@@ -16,6 +16,8 @@ import { aiRouter } from "./routes/ai.js";
 import { contactRouter } from "./routes/contact.js";
 import { errorHandler, notFoundHandler } from "./middleware/error.js";
 
+const createHelmet = helmet as unknown as (options?: HelmetOptions) => RequestHandler;
+
 async function bootstrap() {
   await connectDB();
   const auth = getAuth();
@@ -24,7 +26,7 @@ async function bootstrap() {
   app.set("trust proxy", 1);
 
   app.use(
-    helmet({
+    createHelmet({
       crossOriginResourcePolicy: { policy: "cross-origin" }
     })
   );
