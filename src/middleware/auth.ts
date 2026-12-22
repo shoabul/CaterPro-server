@@ -23,8 +23,9 @@ async function fetchJwks(): Promise<JSONWebKeySet> {
             ? JSON.parse(doc.publicKey)
             : doc.publicKey;
         return {
+          alg: doc.alg || parsed?.alg || "EdDSA",
           ...parsed,
-          kid: doc._id ? String(doc._id) : doc.id || parsed?.kid
+          kid: doc.id ? String(doc.id) : doc._id ? String(doc._id) : parsed?.kid
         };
       } catch {
         return null;
