@@ -63,10 +63,14 @@ aiRouter.post(
       systemInstruction: systemPrompt
     });
 
-    const formattedHistory = history.slice(-8).map((entry) => ({
+    let formattedHistory = history.slice(-8).map((entry) => ({
       role: entry.role === "assistant" ? "model" : "user",
       parts: [{ text: entry.content }]
     }));
+
+    while (formattedHistory.length > 0 && formattedHistory[0].role !== "user") {
+      formattedHistory.shift();
+    }
 
     try {
       const chat = model.startChat({ history: formattedHistory });
