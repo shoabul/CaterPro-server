@@ -31,23 +31,32 @@ async function bootstrap() {
     })
   );
 
-  app.use(
-    cors({
-      origin(origin, callback) {
-        // Allow server-to-server requests (SSLCommerz IPN/callbacks, curl, health checks)
-        if (!origin) return callback(null, true);
-        const normalized = origin.replace(/\/$/, "");
-        if (allowedOrigins.includes(normalized)) {
-          return callback(null, true);
-        }
-        return callback(new Error(`Origin ${origin} not allowed by CORS`));
-      },
-      credentials: true,
-      methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-      allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With"],
-      exposedHeaders: ["set-auth-jwt"]
-    })
-  );
+  const corsMiddleware = cors({
+    origin(origin, callback) {
+      // Allow server-to-server requests (curl, health checks, webhooks without Origin)
+      if (!origin) return callback(null, true);
+      const normalized = origin.replace(/\/$/, "");
+      if (allowedOrigins.includes(normalized)) {
+        return callback(null, true);
+      }
+      return callback(new Error(`Origin ${origin} not allowed by CORS`));
+    },
+    credentials: true,
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With"],
+    exposedHeaders: ["set-auth-jwt"]
+  });
+
+  app.use((req, res, next) => {
+    // SSLCommerz redirects the browser via cross-origin HTML form POST
+    // (e.g. Origin: https://sandbox.sslcommerz.com, securepay.sslcommerz.com, or null from bKash/Nagad).
+    // Skip credentialed API CORS strictly for SSLCommerz callback endpoints;
+    // every payment is still verified server-to-server via SSLCommerz validation API.
+    if (req.path.startsWith("/api/payments/sslcommerz/")) {
+      return next();
+    }
+    return corsMiddleware(req, res, next);
+  });
 
   // Mount BetterAuth BEFORE express.json() so it handles its own request body parsing
   app.all("/api/auth/*splat", toNodeHandler(auth));

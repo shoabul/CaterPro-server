@@ -28,6 +28,7 @@ function generateTransactionId(): string {
 
 async function validateWithSSLCommerz(valId: string): Promise<{
   valid: boolean;
+  transientError?: boolean;
   data: Record<string, unknown>;
 }> {
   const url = new URL(`${sslBaseUrl()}/validator/api/validationserverAPI.php`);
@@ -36,15 +37,51 @@ async function validateWithSSLCommerz(valId: string): Promise<{
   url.searchParams.set("store_passwd", env.SSLCOMMERZ_STORE_PASSWD);
   url.searchParams.set("format", "json");
 
-  const resp = await fetch(url.toString(), { method: "GET" });
-  if (!resp.ok) {
-    return { valid: false, data: { error: `HTTP ${resp.status}` } };
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      const resp = await fetch(url.toString(), {
+        method: "GET",
+        signal: controller.signal
+      }).finally(() => clearTimeout(timer));
+
+      if (!resp.ok) {
+        lastError = `HTTP ${resp.status}`;
+        if (resp.status >= 500 && attempt < 2) continue;
+        return { valid: false, transientError: resp.status >= 500, data: { error: lastError } };
+      }
+
+      const rawText = await resp.text();
+      let data: Record<string, unknown>;
+      try {
+        data = JSON.parse(rawText) as Record<string, unknown>;
+      } catch {
+        lastError = "Non-JSON response from SSLCommerz validator";
+        if (attempt < 2) continue;
+        return {
+          valid: false,
+          transientError: true,
+          data: { error: lastError, preview: rawText.slice(0, 200) }
+        };
+      }
+
+      const status = String(data.status || "").toUpperCase();
+      return {
+        valid: status === "VALID" || status === "VALIDATED",
+        data
+      };
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+      if (attempt < 2) continue;
+    }
   }
-  const data = (await resp.json()) as Record<string, unknown>;
-  const status = String(data.status || "").toUpperCase();
+
   return {
-    valid: status === "VALID" || status === "VALIDATED",
-    data
+    valid: false,
+    transientError: true,
+    data: { error: String(lastError || "Validation request failed") }
   };
 }
 
@@ -57,6 +94,10 @@ async function finalizeSuccessfulPayment(
   if (!tx) throw new AppError(404, "Transaction not found.");
 
   if (tx.status === "paid") {
+    await collections.bookings().updateOne(
+      { _id: new ObjectId(tx.bookingId), paymentStatus: { $ne: "paid" } },
+      { $set: { paymentStatus: "paid", lastTransactionId: tx.transactionId, updatedAt: new Date() } }
+    );
     return { bookingId: tx.bookingId, status: "already_paid" };
   }
 
@@ -64,7 +105,7 @@ async function finalizeSuccessfulPayment(
   const paidAmount = Number(gatewayData.amount ?? gatewayData.currency_amount ?? 0);
   if (Math.abs(paidAmount - tx.amount) > 0.5) {
     await collections.transactions().updateOne(
-      { _id: tx._id },
+      { _id: tx._id, status: { $ne: "paid" } },
       {
         $set: {
           status: "failed",
@@ -81,27 +122,46 @@ async function finalizeSuccessfulPayment(
     .transactions()
     .findOne({ bookingId: tx.bookingId, status: "paid" });
   if (existingPaid) {
+    await collections.bookings().updateOne(
+      { _id: new ObjectId(tx.bookingId), paymentStatus: { $ne: "paid" } },
+      {
+        $set: {
+          paymentStatus: "paid",
+          lastTransactionId: existingPaid.transactionId,
+          updatedAt: new Date()
+        }
+      }
+    );
     return { bookingId: tx.bookingId, status: "already_paid" };
   }
 
   const now = new Date();
-  await collections.transactions().updateOne(
-    { _id: tx._id },
-    {
-      $set: {
-        status: "paid",
-        valId,
-        bankTranId: String(gatewayData.bank_tran_id || ""),
-        cardType: String(gatewayData.card_type || ""),
-        paymentMethod: String(
-          gatewayData.card_issuer || gatewayData.card_type || "SSLCommerz"
-        ),
-        gatewayResponse: gatewayData,
-        verifiedAt: now,
-        updatedAt: now
+  try {
+    await collections.transactions().updateOne(
+      { _id: tx._id, status: { $ne: "paid" } },
+      {
+        $set: {
+          status: "paid",
+          valId,
+          bankTranId: String(gatewayData.bank_tran_id || ""),
+          cardType: String(gatewayData.card_type || ""),
+          paymentMethod: String(
+            gatewayData.card_issuer || gatewayData.card_type || "SSLCommerz"
+          ),
+          gatewayResponse: gatewayData,
+          verifiedAt: now,
+          updatedAt: now
+        }
       }
+    );
+  } catch (err) {
+    // Handle concurrent IPN + browser callback hitting the unique partial index
+    const maybeMongo = err as { code?: number };
+    if (maybeMongo?.code === 11000) {
+      return { bookingId: tx.bookingId, status: "already_paid" };
     }
-  );
+    throw err;
+  }
 
   await collections.bookings().updateOne(
     { _id: new ObjectId(tx.bookingId) },
@@ -261,60 +321,124 @@ paymentsRouter.post(
   })
 );
 
-// SSLCommerz server-to-server callback: success (validates with SSLCommerz validation API!)
+function getClientBaseUrl(): string {
+  return env.CLIENT_URL.split(",")[0].trim().replace(/\/$/, "");
+}
+
+// SSLCommerz browser callback: success (validates with SSLCommerz validation API!)
 paymentsRouter.post(
   "/sslcommerz/success",
   asyncHandler(async (req: Request, res: Response) => {
-    const clientBase = env.CLIENT_URL.split(",")[0].trim().replace(/\/$/, "");
-    const tranId = String(req.body?.tran_id || "");
-    const valId = String(req.body?.val_id || "");
+    const clientBase = getClientBaseUrl();
+    const tranId = String(req.body?.tran_id || req.query?.tran_id || "");
+    const valId = String(req.body?.val_id || req.query?.val_id || "");
 
-    if (!tranId || !valId) {
-      res.redirect(`${clientBase}/dashboard/customer/bookings?payment=failed`);
+    if (!tranId) {
+      res.redirect(303, `${clientBase}/dashboard/customer/bookings?payment=failed`);
       return;
     }
 
-    const tx = await collections.transactions().findOne({ transactionId: tranId });
-    if (!tx) {
-      res.redirect(`${clientBase}/dashboard/customer/bookings?payment=failed`);
-      return;
-    }
+    try {
+      const tx = await collections.transactions().findOne({ transactionId: tranId });
+      if (!tx) {
+        res.redirect(303, `${clientBase}/dashboard/customer/bookings?payment=failed`);
+        return;
+      }
 
-    const validation = await validateWithSSLCommerz(valId);
-    if (!validation.valid) {
-      await collections.transactions().updateOne(
-        { transactionId: tranId },
-        {
-          $set: {
-            status: "failed",
-            gatewayResponse: validation.data,
-            updatedAt: new Date()
-          }
+      // If IPN already verified and finalized this transaction, redirect immediately
+      if (tx.status === "paid") {
+        if (ObjectId.isValid(tx.bookingId)) {
+          await collections.bookings().updateOne(
+            { _id: new ObjectId(tx.bookingId), paymentStatus: { $ne: "paid" } },
+            {
+              $set: {
+                paymentStatus: "paid",
+                lastTransactionId: tx.transactionId,
+                updatedAt: new Date()
+              }
+            }
+          );
         }
-      );
-      await collections.bookings().updateOne(
-        { _id: new ObjectId(tx.bookingId), paymentStatus: { $ne: "paid" } },
-        { $set: { paymentStatus: "awaiting_payment", updatedAt: new Date() } }
-      );
-      res.redirect(
-        `${clientBase}/dashboard/customer/bookings/${tx.bookingId}?payment=failed`
-      );
-      return;
-    }
+        res.redirect(
+          303,
+          `${clientBase}/dashboard/customer/bookings/${tx.bookingId}?payment=success&txn=${encodeURIComponent(tranId)}`
+        );
+        return;
+      }
 
-    const outcome = await finalizeSuccessfulPayment(tranId, valId, validation.data);
-    res.redirect(
-      `${clientBase}/dashboard/customer/bookings/${outcome.bookingId}?payment=${
-        outcome.status === "failed" ? "failed" : "success"
-      }&txn=${encodeURIComponent(tranId)}`
-    );
+      if (!valId) {
+        res.redirect(
+          303,
+          `${clientBase}/dashboard/customer/bookings/${tx.bookingId}?payment=failed`
+        );
+        return;
+      }
+
+      const validation = await validateWithSSLCommerz(valId);
+      if (!validation.valid) {
+        // Re-check in case concurrent IPN just finalized the payment
+        const latestTx = await collections
+          .transactions()
+          .findOne({ transactionId: tranId });
+        if (latestTx?.status === "paid") {
+          res.redirect(
+            303,
+            `${clientBase}/dashboard/customer/bookings/${latestTx.bookingId}?payment=success&txn=${encodeURIComponent(tranId)}`
+          );
+          return;
+        }
+
+        if (validation.transientError) {
+          console.error("[SSLCommerz] Transient validation error on /success:", validation.data);
+          res.redirect(
+            303,
+            `${clientBase}/dashboard/customer/bookings/${tx.bookingId}?payment=pending&txn=${encodeURIComponent(tranId)}`
+          );
+          return;
+        }
+
+        await collections.transactions().updateOne(
+          { transactionId: tranId, status: { $ne: "paid" } },
+          {
+            $set: {
+              status: "failed",
+              gatewayResponse: validation.data,
+              updatedAt: new Date()
+            }
+          }
+        );
+        await collections.bookings().updateOne(
+          { _id: new ObjectId(tx.bookingId), paymentStatus: { $ne: "paid" } },
+          { $set: { paymentStatus: "awaiting_payment", updatedAt: new Date() } }
+        );
+        res.redirect(
+          303,
+          `${clientBase}/dashboard/customer/bookings/${tx.bookingId}?payment=failed`
+        );
+        return;
+      }
+
+      const outcome = await finalizeSuccessfulPayment(tranId, valId, validation.data);
+      res.redirect(
+        303,
+        `${clientBase}/dashboard/customer/bookings/${outcome.bookingId}?payment=${outcome.status === "failed" ? "failed" : "success"
+        }&txn=${encodeURIComponent(tranId)}`
+      );
+    } catch (err) {
+      console.error("[SSLCommerz] /success callback error:", err);
+      res.redirect(303, `${clientBase}/dashboard/customer/bookings?payment=pending`);
+    }
   })
 );
+
+paymentsRouter.get("/sslcommerz/success", (_req: Request, res: Response) => {
+  res.redirect(303, `${getClientBaseUrl()}/dashboard/customer/bookings`);
+});
 
 paymentsRouter.post(
   "/sslcommerz/fail",
   asyncHandler(async (req: Request, res: Response) => {
-    const clientBase = env.CLIENT_URL.split(",")[0].trim().replace(/\/$/, "");
+    const clientBase = getClientBaseUrl();
     const tranId = String(req.body?.tran_id || "");
     const tx = tranId
       ? await collections.transactions().findOne({ transactionId: tranId })
@@ -322,7 +446,7 @@ paymentsRouter.post(
 
     if (tx && tx.status !== "paid") {
       await collections.transactions().updateOne(
-        { _id: tx._id },
+        { _id: tx._id, status: { $ne: "paid" } },
         { $set: { status: "failed", updatedAt: new Date() } }
       );
       await collections.bookings().updateOne(
@@ -334,14 +458,14 @@ paymentsRouter.post(
     const target = tx
       ? `/dashboard/customer/bookings/${tx.bookingId}?payment=failed`
       : `/dashboard/customer/bookings?payment=failed`;
-    res.redirect(`${clientBase}${target}`);
+    res.redirect(303, `${clientBase}${target}`);
   })
 );
 
 paymentsRouter.post(
   "/sslcommerz/cancel",
   asyncHandler(async (req: Request, res: Response) => {
-    const clientBase = env.CLIENT_URL.split(",")[0].trim().replace(/\/$/, "");
+    const clientBase = getClientBaseUrl();
     const tranId = String(req.body?.tran_id || "");
     const tx = tranId
       ? await collections.transactions().findOne({ transactionId: tranId })
@@ -349,7 +473,7 @@ paymentsRouter.post(
 
     if (tx && tx.status !== "paid") {
       await collections.transactions().updateOne(
-        { _id: tx._id },
+        { _id: tx._id, status: { $ne: "paid" } },
         { $set: { status: "failed", updatedAt: new Date() } }
       );
       await collections.bookings().updateOne(
@@ -361,7 +485,7 @@ paymentsRouter.post(
     const target = tx
       ? `/dashboard/customer/bookings/${tx.bookingId}?payment=cancelled`
       : `/dashboard/customer/bookings?payment=cancelled`;
-    res.redirect(`${clientBase}${target}`);
+    res.redirect(303, `${clientBase}${target}`);
   })
 );
 
